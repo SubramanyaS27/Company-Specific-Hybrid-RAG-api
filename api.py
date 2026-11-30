@@ -1,13 +1,42 @@
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+import logging
+import os
+import time
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from rag_pipeline import ASSETS, CONFIG, ROLE_SCOPED_CACHE, run_rag_query
+from rag_pipeline import ASSETS, CONFIG, ROLE_SCOPED_CACHE, SEMANTIC_CACHE, run_rag_query
+
+logger = logging.getLogger("southwind.api")
+
+# Simple per-IP sliding-window limiter. The demo link is public, and every miss spends Groq free-tier quota.
+RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "20"))
+_REQUEST_LOG: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate_limit(request: Request) -> None:
+    now = time.monotonic()
+    if len(_REQUEST_LOG) > 5000:
+        _REQUEST_LOG.clear()
+    window = _REQUEST_LOG[_client_ip(request)]
+    while window and now - window[0] > 60:
+        window.popleft()
+    if len(window) >= RATE_LIMIT_PER_MIN:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute and try again.")
+    window.append(now)
 
 
 class AskRequest(BaseModel):
@@ -26,7 +55,7 @@ async def lifespan(app: FastAPI):
         ASSETS.close()
 
 
-app = FastAPI(title="Southwind Labs RBAC Hybrid RAG", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Southwind Labs RBAC Hybrid RAG", version="1.1.0", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -37,11 +66,13 @@ def health() -> dict:
         "max_context_tokens": CONFIG.max_context_tokens,
         "max_generation_tokens": CONFIG.max_generation_tokens,
         "cached_entries": len(ROLE_SCOPED_CACHE),
+        "semantic_cache": SEMANTIC_CACHE.stats(),
     }
 
 
 @app.post("/ask")
-def ask(req: AskRequest) -> dict:
+def ask(req: AskRequest, request: Request) -> dict:
+    _check_rate_limit(request)
     try:
         return run_rag_query(
             query=req.query,
@@ -52,7 +83,11 @@ def ask(req: AskRequest) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
+        logger.exception("RuntimeError while answering")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except Exception as exc:  # any failure is returned as a JSON error
+        logger.exception("Unexpected error while answering")
+        raise HTTPException(status_code=500, detail="Internal error. Check the server logs.") from exc
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -317,7 +352,10 @@ def ui() -> str:
     }
     .badge.running { background: var(--amber-bg); color: var(--amber); }
     .badge.passed { background: var(--green-bg); color: var(--green); }
-    .badge.warn { background: var(--red-bg); color: var(--red); }
+    .badge.warn { background: var(--amber-bg); color: var(--amber); }
+    .badge.blocked { background: var(--red-bg); color: var(--red); }
+    .badge.hit { background: var(--green-bg); color: var(--green); }
+    .badge.miss, .badge.skipped { background: #eef1f5; color: #64748b; }
 
     @media (max-width: 1050px) {
       .app-shell { grid-template-columns: 1fr; }
@@ -462,16 +500,16 @@ def ui() -> str:
       <div class="r-card">
         <div class="r-title"><span>Live Pipeline Trace</span><span id="traceTotalMs" style="font-size:0.75rem;color:#64748b;">Idle</span></div>
         <div id="traceList">
-          <div class="trace-step" data-step="0"><div><div class="step-name">1. Input guardrail</div><div class="step-desc">Validate query &amp; scope</div></div><span class="badge" id="b-0">Idle</span></div>
-          <div class="trace-step" data-step="1"><div><div class="step-name">2. Role validation</div><div class="step-desc">Check RBAC tier</div></div><span class="badge" id="b-1">Idle</span></div>
-          <div class="trace-step" data-step="2"><div><div class="step-name">3. Semantic cache</div><div class="step-desc">Role-scoped lookup</div></div><span class="badge" id="b-2">Idle</span></div>
-          <div class="trace-step" data-step="3"><div><div class="step-name">4. Dense retrieval</div><div class="step-desc">Qdrant vector search</div></div><span class="badge" id="b-3">Idle</span></div>
-          <div class="trace-step" data-step="4"><div><div class="step-name">5. BM25 retrieval</div><div class="step-desc">Lexical keyword search</div></div><span class="badge" id="b-4">Idle</span></div>
-          <div class="trace-step" data-step="5"><div><div class="step-name">6. RRF fusion</div><div class="step-desc">Merge &amp; deduplicate hits</div></div><span class="badge" id="b-5">Idle</span></div>
-          <div class="trace-step" data-step="6"><div><div class="step-name">7. Reranking</div><div class="step-desc">Cross-encoder rescoring</div></div><span class="badge" id="b-6">Idle</span></div>
-          <div class="trace-step" data-step="7"><div><div class="step-name">8. Governance gate</div><div class="step-desc">650-token context budget</div></div><span class="badge" id="b-7">Idle</span></div>
-          <div class="trace-step" data-step="8"><div><div class="step-name">9. LLM generation</div><div class="step-desc">Groq grounded response</div></div><span class="badge" id="b-8">Idle</span></div>
-          <div class="trace-step" data-step="9"><div><div class="step-name">10. Citation check</div><div class="step-desc">Sanitize [S#] references</div></div><span class="badge" id="b-9">Idle</span></div>
+          <div class="trace-step" data-step="0"><div><div class="step-name">1. Input guardrail</div><div class="step-desc" id="d-0">Validate query &amp; scope</div></div><span class="badge" id="b-0">Idle</span></div>
+          <div class="trace-step" data-step="1"><div><div class="step-name">2. Role validation</div><div class="step-desc" id="d-1">Check RBAC tier</div></div><span class="badge" id="b-1">Idle</span></div>
+          <div class="trace-step" data-step="2"><div><div class="step-name">3. Semantic cache</div><div class="step-desc" id="d-2">Role-scoped lookup</div></div><span class="badge" id="b-2">Idle</span></div>
+          <div class="trace-step" data-step="3"><div><div class="step-name">4. Dense retrieval</div><div class="step-desc" id="d-3">Qdrant vector search</div></div><span class="badge" id="b-3">Idle</span></div>
+          <div class="trace-step" data-step="4"><div><div class="step-name">5. BM25 retrieval</div><div class="step-desc" id="d-4">Lexical keyword search</div></div><span class="badge" id="b-4">Idle</span></div>
+          <div class="trace-step" data-step="5"><div><div class="step-name">6. RRF fusion</div><div class="step-desc" id="d-5">Merge &amp; deduplicate hits</div></div><span class="badge" id="b-5">Idle</span></div>
+          <div class="trace-step" data-step="6"><div><div class="step-name">7. Reranking</div><div class="step-desc" id="d-6">Cross-encoder rescoring</div></div><span class="badge" id="b-6">Idle</span></div>
+          <div class="trace-step" data-step="7"><div><div class="step-name">8. Relevance and access gate</div><div class="step-desc" id="d-7">Authorized-content check</div></div><span class="badge" id="b-7">Idle</span></div>
+          <div class="trace-step" data-step="8"><div><div class="step-name">9. LLM generation</div><div class="step-desc" id="d-8">Groq grounded response</div></div><span class="badge" id="b-8">Idle</span></div>
+          <div class="trace-step" data-step="9"><div><div class="step-name">10. Output guardrail</div><div class="step-desc" id="d-9">Secrets &amp; citation scan</div></div><span class="badge" id="b-9">Idle</span></div>
         </div>
       </div>
     </aside>
@@ -507,39 +545,32 @@ def ui() -> str:
       el.className = "badge" + (cls ? " " + cls : "");
     }
 
+    const STATUS_LABEL = { passed: "Passed", blocked: "Blocked", warn: "Warning", hit: "Hit", miss: "Miss", skipped: "Skipped" };
+    const DEFAULT_DESC = ["Validate query & scope", "Check RBAC tier", "Role-scoped lookup", "Qdrant vector search",
+      "Lexical keyword search", "Merge & deduplicate hits", "Cross-encoder rescoring", "Authorized-content check",
+      "Groq grounded response", "Secrets & citation scan"];
+
     function startTraceAnim() {
-      if (stepTimer) clearInterval(stepTimer);
-      for (let i = 0; i < 10; i++) setStepBadge(i, "Queued", "");
-      let cur = 0;
-      setStepBadge(0, "Running", "running");
-      stepTimer = setInterval(() => {
-        if (cur < 10) setStepBadge(cur, "Passed", "passed");
-        cur = (cur + 1) % 10;
-        setStepBadge(cur, "Running", "running");
-      }, 280);
+      if (stepTimer) { clearInterval(stepTimer); stepTimer = null; }
+      for (let i = 0; i < 10; i++) setStepBadge(i, i === 0 ? "Running" : "Queued", i === 0 ? "running" : "");
     }
 
     function completeTrace(data) {
-      if (stepTimer) {
-        clearInterval(stepTimer);
-        stepTimer = null;
-      }
+      if (stepTimer) { clearInterval(stepTimer); stepTimer = null; }
       const t = data.telemetry || {};
       const retMs = t.retrieval_rerank_ms ?? 0;
       const packMs = t.context_pack_ms ?? 0;
       const llmMs = t.llm_ms ?? 0;
       const totMs = t.total_ms ?? 0;
 
-      setStepBadge(0, "Passed", "passed");
-      setStepBadge(1, data.role, "passed");
-      setStepBadge(2, data.cache_hit ? "Hit" : "Miss", data.cache_hit ? "passed" : "");
-      setStepBadge(3, data.cache_hit ? "Skipped" : (retMs / 2).toFixed(0) + "ms", "passed");
-      setStepBadge(4, data.cache_hit ? "Skipped" : (retMs / 2).toFixed(0) + "ms", "passed");
-      setStepBadge(5, data.cache_hit ? "Skipped" : "Merged", "passed");
-      setStepBadge(6, data.cache_hit ? "Skipped" : "Scored", "passed");
-      setStepBadge(7, packMs.toFixed(0) + "ms", "passed");
-      setStepBadge(8, data.cache_hit ? "0ms" : llmMs.toFixed(0) + "ms", "passed");
-      setStepBadge(9, "Verified", "passed");
+      // Render the per-stage events returned by the backend.
+      (data.trace || []).forEach((ev, i) => {
+        const label = STATUS_LABEL[ev.status] || ev.status;
+        const timing = (ev.ms !== null && ev.ms !== undefined && ev.status !== "skipped") ? " \u00b7 " + Math.round(ev.ms) + "ms" : "";
+        setStepBadge(i, label + timing, ev.status === "skipped" ? "skipped" : ev.status);
+        const d = document.getElementById("d-" + i);
+        if (d) d.textContent = ev.detail || DEFAULT_DESC[i];
+      });
 
       document.getElementById("traceTotalMs").textContent = totMs.toFixed(0) + " ms";
       document.getElementById("trRetrieve").textContent = retMs + " ms";
@@ -565,28 +596,30 @@ def ui() -> str:
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ query, role, use_cache: useCache })
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Request failed");
+        const raw = await res.text();
+        let data;
+        try { data = JSON.parse(raw); }
+        catch (e) {
+          throw new Error("The server returned HTTP " + res.status + " with no readable body. It may be restarting or out of memory.");
+        }
+        if (!res.ok) throw new Error(data.detail || ("HTTP " + res.status));
 
         if (data.cache_hit) {
           cacheHits += 1;
           document.getElementById("kpiCacheHits").textContent = String(cacheHits);
         }
 
-        const ansLower = (data.answer || "").toLowerCase();
-        const isRestricted =
-          (data.active_citations || []).length === 0 ||
-          ansLower.includes("do not contain") ||
-          ansLower.includes("restricted") ||
-          ansLower.includes("not authorized");
-        if (isRestricted) {
-          if (role === "employee" && query.toLowerCase().includes("finance")) {
-            accessDenials += 1;
-            document.getElementById("kpiAccessDenials").textContent = String(accessDenials);
-          } else {
-            guardrailBlocks += 1;
-            document.getElementById("kpiGuardrailBlocks").textContent = String(guardrailBlocks);
-          }
+        // Session counters are driven by the guardrail and access flags in the response.
+        const guard = data.guardrail || {};
+        const guardTripped = !!((guard.input && guard.input.blocked) ||
+          (guard.output && (guard.output.blocked || guard.output.redactions > 0)));
+        if (guardTripped) {
+          guardrailBlocks += 1;
+          document.getElementById("kpiGuardrailBlocks").textContent = String(guardrailBlocks);
+        }
+        if (data.access_denied) {
+          accessDenials += 1;
+          document.getElementById("kpiAccessDenials").textContent = String(accessDenials);
         }
 
         completeTrace(data);
@@ -600,7 +633,8 @@ def ui() -> str:
           <span class="pill">Role: <b>${data.role}</b></span>
           <span class="pill">Mode: <b>${data.compression_mode}</b></span>
           <span class="pill">Tokens: <b>${data.used_context_tokens}/${data.total_planned_tokens}</b></span>
-          <span class="pill">Cache: <b>${data.cache_hit ? "HIT" : "MISS"}</b></span>
+          <span class="pill">Cache: <b>${data.cache_hit ? ("HIT (" + (data.cache_type || "") + ")") : "MISS"}</b></span>
+          <span class="pill">Outcome: <b>${data.outcome}</b></span>
           <span class="pill">LLM: <b>${t.llm_ms ?? 0} ms</b></span>
           <span class="pill">Total: <b>${t.total_ms ?? 0} ms</b></span>
         `;

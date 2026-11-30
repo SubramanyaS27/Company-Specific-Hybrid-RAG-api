@@ -18,10 +18,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Syntax & RBAC Metadata Sanity Check
-        run: |
-          python -m py_compile rag_pipeline.py api.py
-          python -c "import json; chunks=json.load(open('chunks.json', encoding='utf-8')); assert len(chunks) > 0; print('Verified chunks:', len(chunks))"
+      - name: Install test dependencies
+        run: pip install pytest numpy rank-bm25 python-dotenv qdrant-client
+
+      - name: Compile check
+        run: python -m py_compile rag_pipeline.py guardrails.py semantic_cache.py ingest_sections.py api.py
+
+      - name: Unit tests (access policy, guardrails, semantic cache, pipeline flow; no models needed)
+        run: python -m pytest -q
 
       - name: Build Docker Image (Smoke Test)
         run: docker build -t company-hybrid-rag-api:ci .
