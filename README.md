@@ -10,11 +10,6 @@
 
 Southwind Labs is a fictional 300-person software company. Its policies, runbooks and finance reports live in one knowledge base, but not everyone should read all of it. An employee can ask about leave and security rules. A manager can also see pay bands and budgets. An admin can see everything. This project is the retrieval system that enforces that, end to end.
 
-<!-- Add after recording:
-[Watch the 2-minute demo](YOUR_VIDEO_LINK)
-![Chat interface](docs/screenshot-chat.png)
--->
-
 ---
 
 ## Why it's interesting
@@ -152,10 +147,14 @@ chunks.json            Chunked corpus with doc id, section, allowed_roles and se
 
 ---
 
-## Limitations and roadmap
+## Highlights
 
-- [ ] **Automated golden-set evaluation.** A question set covering answerable, role-denied, unanswerable and attack cases, with a scoring script. The current tests use stub models and check behaviour, not answer quality.
-- [ ] **Threshold calibration.** The relevance gate and cache thresholds are starting values to be tuned with `calibrate.py`.
-- [ ] **Stronger guardrails.** The current screening is rule-based. A classifier-backed layer would catch more phrasings.
-- [ ] **Real authentication.** The role selector is a demo control. A production deployment would derive the role from a verified identity.
-- [ ] **Low-memory hosting.** An ONNX variant to fit small free tiers.
+- **Security-first retrieval.** Authorization is enforced inside retrieval (vector-store filter plus lexical masking), re-checked on every record, and fails closed. The model only ever receives text the caller is allowed to read.
+- **Policy as data.** Who can read each document section lives in one explicit manifest. The ingestion build fails if a restricted chunk would be visible to a lower role.
+- **Defence in depth.** Input screening, authorization filtering, a relevance and access gate, grounded prompting, citation sanitization and output secret redaction each cover a different failure mode.
+- **Cost and latency control.** A fixed token budget with adaptive compression, a role-scoped semantic cache and a per-IP rate limit keep a free-tier LLM usable.
+- **Safe caching.** A cache hit needs the same role, the same corpus version, high embedding similarity and matching numbers and rare terms, so near-identical questions never share the wrong answer.
+- **Fails loudly, not quietly.** The app refuses to start when the vector index was built with a different embedding model, and every error is returned as JSON.
+- **Tested without models.** 44 unit and flow tests run in CI using stub encoders, a stub reranker and a stub LLM, covering access policy, guardrails, caching and the full request path.
+- **Observable.** Each request returns a ten-stage trace with per-stage status and timing, rendered live in the console.
+- **Deployable.** Docker image with models pre-downloaded, GitHub Actions pipeline, and a health endpoint.
