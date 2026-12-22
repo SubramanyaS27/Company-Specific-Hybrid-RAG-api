@@ -82,7 +82,7 @@ While red-teaming my own build, an employee-role query about finance approval li
 ## Quick start
 
 ```bash
-git clone https://github.com/SubramanyaS27/Company-Specific-Hybrid-RAG-api.git
+git clone [https://github.com/SubramanyaS27/Company-Specific-Hybrid-RAG-api.git](https://github.com/SubramanyaS27/Company-Specific-Hybrid-RAG-api.git)
 cd Company-Specific-Hybrid-RAG-api
 
 python -m venv .venv
@@ -142,8 +142,20 @@ semantic_cache.py      Role-scoped semantic cache with a term-agreement guard
 ingest_sections.py     Section-aware ingestion driven by the access manifest
 calibrate.py           Prints the scores needed to tune thresholds (needs the real models)
 tests/                 Access policy, guardrail, cache and end-to-end flow tests
+eval/                  Golden evaluation set covering answerable, RBAC, unanswerable, and guardrail tests
 chunks.json            Chunked corpus with doc id, section, allowed_roles and sensitivity
 ```
+
+---
+
+## Evaluation
+
+The system is tested against a structured golden evaluation set in [`eval/golden_eval_set.md`](eval/golden_eval_set.md), covering four categories:
+
+- **Answerable (A01–A34):** factual retrieval, citations, and exact-term/semantic queries across roles.
+- **Role-denied (B01–B21):** verifying lower roles are blocked from restricted content without leaking details.
+- **Unanswerable (C01–C20):** out-of-scope questions that should return honest "I don't know" refusals.
+- **Guardrails & cache (D01–D22b):** prompt injection, secret redaction, identity spoofing, and cache-safety checks.
 
 ---
 
